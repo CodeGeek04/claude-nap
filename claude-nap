@@ -1,0 +1,716 @@
+#!/usr/bin/python3
+"""claude-nap: close Claude Code sessions that have sat idle for hours, to free memory.
+
+A closed session is not lost: its transcript stays on disk, and
+`claude-nap resume` brings it back where it left off.
+
+Commands:
+  claude-nap status              what is running, and what would be closed
+  claude-nap run [--hours N]     close sessions idle for N hours (default 4)
+  claude-nap resume              reopen the session closed in this terminal
+                                 (else in this folder, else the latest one)
+  claude-nap install [--hours N] run automatically every 15 minutes (launchd)
+  claude-nap uninstall           stop running automatically
+  claude-nap log                 recently closed sessions
+
+A session is only closed when every one of these holds:
+  * Claude Code reports it as "idle" (waiting for you), for at least N hours
+  * its transcript exists on disk, so it can be resumed
+  * it is not running a shell command or background task
+  * it is an interactive terminal session, and the PID still belongs to it
+
+Every Claude profile is covered: ~/.claude, ~/.claude2 and any other
+~/.claude* folder with sessions in it, plus $CLAUDE_CONFIG_DIR.
+"""
+
+import argparse
+import calendar
+import ctypes
+import ctypes.util
+import glob
+import json
+import os
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+HOME = os.path.expanduser("~")
+DEFAULT_CONFIG_DIR = os.path.join(HOME, ".claude")
+
+LABEL = "local.claude-nap"
+PLIST_PATH = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
+LOG_PATH = os.path.join(HOME, "Library", "Logs", "claude-nap.log")
+HISTORY_PATH = os.path.join(HOME, ".local", "state", "claude-nap", "closed.jsonl")
+# launchd jobs cannot read ~/Desktop or ~/Documents without a privacy prompt,
+# so `install` copies this script somewhere launchd can always reach.
+INSTALL_PATH = os.path.join(HOME, ".local", "bin", "claude-nap")
+
+DEFAULT_HOURS = 4.0
+INTERVAL_MINUTES = 15
+# A descendant with one of these names means the session is doing work:
+# Claude runs tool commands and background tasks through a shell, and keeps
+# `caffeinate` alive while it is busy.
+BUSY_CHILDREN = {"sh", "bash", "zsh", "fish", "dash", "caffeinate"}
+# Launch flags worth repeating on resume (flag -> takes a value). Everything
+# else is left out: session selection, prompts, and what the cmux wrapper adds.
+RESUME_FLAGS = {
+    "--dangerously-skip-permissions": False,
+    "--allow-dangerously-skip-permissions": False,
+    "--permission-mode": True,
+    "--model": True,
+}
+
+
+@dataclass
+class Proc:
+    pid: int
+    ppid: int
+    rss_kb: int
+    start: float  # epoch seconds
+    tty: str
+    comm: str
+
+
+@dataclass
+class Session:
+    pid: int
+    name: str
+    session_id: str
+    cwd: str
+    status: str
+    idle_seconds: float
+    mem_mb: int
+    tty: str
+    shell_pid: int
+    config_dir: str
+    reason: Optional[str]  # why it is kept; None means it can be closed
+
+
+@dataclass
+class Closed:
+    """One line of the history file: everything `resume` needs."""
+    time: float
+    session_id: str
+    name: str
+    cwd: str
+    tty: str
+    shell_pid: int
+    config_dir: str
+    config_env: Optional[str]  # CLAUDE_CONFIG_DIR exactly as the session had it
+    flags: List[str] = field(default_factory=list)
+    mem_mb: int = 0
+    idle_seconds: float = 0.0
+
+
+# ---------------------------------------------------------------- processes
+
+def process_table() -> Dict[int, Proc]:
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,rss=,lstart=,tty=,comm="],
+        capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+    procs = {}
+    for line in out.splitlines():
+        # lstart is five words, e.g. "Wed Nov 18 15:43:35 2026"
+        parts = line.split(None, 9)
+        if len(parts) < 10:
+            continue
+        try:
+            pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[2])
+            start = time.mktime(time.strptime(" ".join(parts[3:8]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            continue
+        procs[pid] = Proc(pid, ppid, rss, start, parts[8], parts[9])
+    return procs
+
+
+def descendants(pid: int, procs: Dict[int, Proc]) -> List[Proc]:
+    children: Dict[int, List[Proc]] = {}
+    for p in procs.values():
+        children.setdefault(p.ppid, []).append(p)
+    found, stack = [], [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            found.append(child)
+            stack.append(child.pid)
+    return found
+
+
+def ancestors(pid: int, procs: Dict[int, Proc]) -> set:
+    seen = set()
+    while pid in procs and pid not in seen and pid > 1:
+        seen.add(pid)
+        pid = procs[pid].ppid
+    return seen
+
+
+def is_claude(proc: Proc) -> bool:
+    return os.path.basename(proc.comm) == "claude"
+
+
+def argv_and_env(pid: int) -> Tuple[List[str], Dict[str, str]]:
+    """A process's exact arguments and environment (macOS KERN_PROCARGS2)."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+        return [], {}
+    buf = ctypes.create_string_buffer(argmax.value)
+    size = ctypes.c_size_t(argmax.value)
+    if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buf, ctypes.byref(size), None, 0) != 0:
+        return [], {}
+    data = buf.raw[:size.value]
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    rest = data[4:]
+    start = rest.find(b"\0")  # end of the executable path, then padding
+    while 0 <= start < len(rest) and rest[start] == 0:
+        start += 1
+    strings = rest[start:].split(b"\0")
+    argv = [s.decode(errors="replace") for s in strings[:argc]]
+    env = {}
+    for s in strings[argc:]:
+        if not s:
+            break
+        key, _, value = s.decode(errors="replace").partition("=")
+        env[key] = value
+    return argv, env
+
+
+def resume_flags(argv: List[str]) -> List[str]:
+    flags, i = [], 1
+    while i < len(argv) and argv[i] != "--":
+        name, eq, _ = argv[i].partition("=")
+        if name in RESUME_FLAGS:
+            if not RESUME_FLAGS[name] or eq:
+                flags.append(argv[i])
+            elif i + 1 < len(argv):
+                flags += [argv[i], argv[i + 1]]
+                i += 1
+        i += 1
+    return flags
+
+
+def same_process(record: dict, proc: Proc) -> bool:
+    """Guard against a stale session file whose PID now belongs to something else."""
+    proc_start = record.get("procStart")  # recorded in UTC
+    if proc_start:
+        try:
+            recorded = calendar.timegm(time.strptime(" ".join(proc_start.split()), "%a %b %d %H:%M:%S %Y"))
+            return abs(recorded - proc.start) <= 2
+        except ValueError:
+            pass
+    started_at = record.get("startedAt")
+    if started_at:
+        return -5 <= started_at / 1000 - proc.start <= 600
+    return is_claude(proc)
+
+
+def background_work(kids: List[Proc]) -> Optional[str]:
+    """Describe what the session is still running, or None if only helpers remain.
+
+    MCP servers and terminal hooks talk to Claude over pipes or /dev/null.
+    Commands Claude started (background tasks, dev servers) write their output
+    to a file instead, and closing the session would stop them.
+    """
+    names = sorted({os.path.basename(k.comm) for k in kids} & BUSY_CHILDREN)
+    if names:
+        return "running a command (" + ", ".join(names) + ")"
+    if not kids:
+        return None
+    out = subprocess.run(["lsof", "-a", "-p", ",".join(str(k.pid) for k in kids), "-d", "1", "-F", "ptn"],
+                         capture_output=True, text=True).stdout
+    by_pid = {k.pid: k for k in kids}
+    pid, ftype = None, None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("t"):
+            ftype = line[1:]
+        elif line.startswith("n") and ftype == "REG" and pid in by_pid:
+            return f"running a background task ({os.path.basename(by_pid[pid].comm)} > {os.path.basename(line[1:])})"
+    return None
+
+
+def process_cwd(pid: int) -> str:
+    out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                         capture_output=True, text=True).stdout
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+# ----------------------------------------------------------------- profiles
+
+def config_dirs() -> List[str]:
+    """Every Claude profile folder: ~/.claude, ~/.claude2, ..., and $CLAUDE_CONFIG_DIR."""
+    dirs = [d for d in glob.glob(os.path.join(HOME, ".claude*")) if os.path.isdir(os.path.join(d, "sessions"))]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        dirs.append(os.environ["CLAUDE_CONFIG_DIR"])
+    seen, unique = set(), []
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real not in seen:
+            seen.add(real)
+            unique.append(d)
+    return unique
+
+
+def profile_label(config_dir: str) -> str:
+    if os.path.realpath(config_dir) == os.path.realpath(DEFAULT_CONFIG_DIR):
+        return ""
+    return " [" + os.path.basename(config_dir.rstrip("/")).lstrip(".") + "]"
+
+
+def transcript_exists(config_dir: str, session_id: str) -> bool:
+    return bool(session_id) and bool(glob.glob(os.path.join(config_dir, "projects", "*", session_id + ".jsonl")))
+
+
+def session_records(procs: Dict[int, Proc]):
+    """(config_dir, record, proc) for each live session file, across all profiles."""
+    for config_dir in config_dirs():
+        for path in glob.glob(os.path.join(config_dir, "sessions", "*.json")):
+            try:
+                with open(path) as f:
+                    record = json.load(f)
+                pid = int(record["pid"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            proc = procs.get(pid)
+            if proc is not None and same_process(record, proc):
+                yield config_dir, record, proc
+
+
+# ----------------------------------------------------------------- sessions
+
+def scan(hours: float) -> List[Session]:
+    procs = process_table()
+    now = time.time()
+    mine = ancestors(os.getpid(), procs)
+    sessions, covered = [], set()
+
+    for config_dir, record, proc in session_records(procs):
+        pid = proc.pid
+        covered.add(pid)
+        kids = descendants(pid, procs)
+        mem_mb = (proc.rss_kb + sum(k.rss_kb for k in kids)) // 1024
+        status = record.get("status") or "unknown"
+        changed = record.get("statusUpdatedAt") or record.get("updatedAt") or 0
+        idle = now - changed / 1000 if status == "idle" and changed else 0.0
+        session_id = record.get("sessionId", "")
+
+        if pid in mine:
+            reason = "this is the session running claude-nap"
+        elif record.get("kind", "interactive") != "interactive":
+            reason = f"not an interactive session ({record.get('kind')})"
+        elif status != "idle":
+            reason = f"status is {status}"
+        elif idle < hours * 3600:
+            reason = f"idle less than {fmt_hours(hours)}"
+        elif not transcript_exists(config_dir, session_id):
+            reason = "transcript not on disk, could not be resumed"
+        elif proc.tty in ("", "??"):
+            reason = "not attached to a terminal"
+        else:
+            # Checked last: it runs lsof, so only for sessions otherwise ready to close.
+            reason = background_work(kids)
+
+        name = record.get("name") or os.path.basename(record.get("cwd", "")) or "?"
+        sessions.append(Session(
+            pid=pid, name=name + profile_label(config_dir), session_id=session_id,
+            cwd=record.get("cwd", ""), status=status, idle_seconds=idle, mem_mb=mem_mb,
+            tty=proc.tty, shell_pid=proc.ppid, config_dir=config_dir, reason=reason,
+        ))
+
+    # Claude processes with no session file anywhere (very old Claude Code, or a
+    # profile folder that does not start with .claude): listed, never closed.
+    for proc in procs.values():
+        if is_claude(proc) and proc.pid not in covered and proc.tty not in ("", "??"):
+            kids = descendants(proc.pid, procs)
+            cwd = process_cwd(proc.pid)
+            sessions.append(Session(
+                pid=proc.pid, name=f"{os.path.basename(cwd) or '?'} (unknown)", session_id="", cwd=cwd,
+                status="unknown", idle_seconds=0.0,
+                mem_mb=(proc.rss_kb + sum(k.rss_kb for k in kids)) // 1024, tty=proc.tty,
+                shell_pid=proc.ppid, config_dir="", reason="no session status file found",
+            ))
+
+    sessions.sort(key=lambda s: (s.reason is not None, -s.idle_seconds, -s.mem_mb))
+    return sessions
+
+
+def running_session_ids() -> set:
+    return {record.get("sessionId") for _, record, _ in session_records(process_table())}
+
+
+def alive(pid: int) -> bool:
+    """True while the process runs; an exited process waiting to be reaped counts as gone."""
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
+
+
+def close(session: Session) -> Optional[Closed]:
+    argv, env = argv_and_env(session.pid)  # read now: gone once it exits
+    entry = Closed(
+        time=time.time(), session_id=session.session_id, name=session.name, cwd=session.cwd,
+        tty=session.tty, shell_pid=session.shell_pid, config_dir=session.config_dir,
+        config_env=env.get("CLAUDE_CONFIG_DIR"), flags=resume_flags(argv),
+        mem_mb=session.mem_mb, idle_seconds=session.idle_seconds,
+    )
+    os.kill(session.pid, signal.SIGTERM)
+    deadline = time.time() + 15
+    while time.time() < deadline and alive(session.pid):
+        time.sleep(0.25)
+    if alive(session.pid):
+        # Transcripts are written as the conversation goes, so this loses nothing.
+        os.kill(session.pid, signal.SIGKILL)
+        time.sleep(1)
+    if alive(session.pid):
+        return None
+    save_history(entry)
+    tell_terminal(session)
+    return entry
+
+
+def tell_terminal(session: Session) -> None:
+    """Leave a note in the terminal the session ran in, so it is clear why it ended.
+
+    The note lands below the prompt the shell drew when Claude exited. If the
+    shell is sitting at that prompt, it then gets SIGINT, as Ctrl+C would send,
+    so it draws a fresh prompt under the note instead of leaving the cursor on
+    an empty line.
+    """
+    wait_for_prompt(session.shell_pid)
+    refresh = shell_at_prompt(session)
+    note = (
+        f"\r\n\033[2m[claude-nap] closed after {fmt_duration(session.idle_seconds)} idle "
+        f"to free ~{session.mem_mb} MB. Bring it back with:\033[0m claude-nap resume"
+        + ("" if refresh else "\r\n")  # the shell moves to a new line itself on SIGINT
+    )
+    try:
+        fd = os.open("/dev/" + session.tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            os.write(fd, note.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+    if refresh:
+        try:
+            os.kill(session.shell_pid, signal.SIGINT)
+        except OSError:
+            pass
+
+
+def wait_for_prompt(shell_pid: int, timeout: float = 5.0) -> None:
+    """Wait until the shell has drawn its prompt after the session ended.
+
+    Building a prompt (git status and the like) runs child processes and uses
+    CPU; once the shell has no children and its CPU time holds still for a
+    moment, it is waiting for input. Gives up after `timeout` either way.
+    """
+    time.sleep(0.3)
+    last_cpu, steady_since = None, None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        cpu = subprocess.run(["ps", "-o", "time=", "-p", str(shell_pid)],
+                             capture_output=True, text=True).stdout.strip()
+        if not cpu:
+            return  # the shell is gone
+        busy = subprocess.run(["pgrep", "-P", str(shell_pid)], capture_output=True).returncode == 0
+        if busy or cpu != last_cpu:
+            steady_since = None
+        elif steady_since is None:
+            steady_since = time.time()
+        elif time.time() - steady_since >= 0.4:
+            return
+        last_cpu = cpu
+        time.sleep(0.1)
+
+
+def shell_at_prompt(session: Session) -> bool:
+    """True if the session's parent is a shell that owns its terminal's foreground,
+    meaning nothing else is running there and it is waiting at its prompt."""
+    out = subprocess.run(["ps", "-o", "tpgid=,pgid=,tty=,comm=", "-p", str(session.shell_pid)],
+                         capture_output=True, text=True).stdout.split(None, 3)
+    if len(out) < 4:
+        return False
+    tpgid, pgid, tty, comm = out
+    shell = os.path.basename(comm.strip().lstrip("-"))
+    return shell in {"zsh", "bash", "fish", "sh"} and tty == session.tty and tpgid == pgid == str(session.shell_pid)
+
+
+def applescript_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notify(text: str, subtitle: str = "") -> None:
+    script = f"display notification {applescript_string(text)} with title \"claude-nap\""
+    if subtitle:
+        script += f" subtitle {applescript_string(subtitle)}"
+    subprocess.run(["osascript", "-e", script], capture_output=True)
+
+
+def notify_closed(closed: List[Session]) -> None:
+    """One notification per closed session, with its folder; a summary past three."""
+    for s in closed[:3]:
+        notify(f"Closed \"{s.name}\" after {fmt_duration(s.idle_seconds)} idle, freed ~{s.mem_mb} MB. "
+               f"Resume: claude-nap resume", subtitle=short_path(s.cwd))
+    rest = closed[3:]
+    if rest:
+        notify(", ".join(short_path(s.cwd) for s in rest),
+               subtitle=f"Closed {len(rest)} more, freed ~{sum(s.mem_mb for s in rest)} MB")
+
+
+# ------------------------------------------------------------------ history
+
+def save_history(entry: Closed) -> None:
+    os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+    with open(HISTORY_PATH, "a") as f:
+        f.write(json.dumps(asdict(entry)) + "\n")
+
+
+def load_history() -> List[Closed]:
+    entries = []
+    try:
+        with open(HISTORY_PATH) as f:
+            for line in f:
+                try:
+                    entries.append(Closed(**json.loads(line)))
+                except (ValueError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return entries
+
+
+# --------------------------------------------------------------- formatting
+
+def fmt_duration(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 48 * 3600:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.0f}d"
+
+
+def fmt_hours(hours: float) -> str:
+    return f"{hours:g}h"
+
+
+def stamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M")
+
+
+def short_path(path: str) -> str:
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+
+
+# ----------------------------------------------------------------- commands
+
+def cmd_status(args) -> None:
+    sessions = scan(args.hours)
+    if not sessions:
+        print("No Claude sessions running.")
+        return
+    print(f"{'PID':>6}  {'SESSION':<34} {'STATE':<12} {'MEMORY':>7}  ACTION")
+    for s in sessions:
+        state = f"idle {fmt_duration(s.idle_seconds)}" if s.status == "idle" else s.status
+        close_label = "\033[33mclose\033[0m" if sys.stdout.isatty() else "close"
+        action = close_label if s.reason is None else f"keep: {s.reason}"
+        print(f"{s.pid:>6}  {s.name[:34]:<34} {state:<12} {s.mem_mb:>4} MB  {action}")
+    closable = [s for s in sessions if s.reason is None]
+    total = sum(s.mem_mb for s in sessions)
+    print(f"\n{len(sessions)} sessions using ~{total} MB. Idle threshold: {fmt_hours(args.hours)}.")
+    if closable:
+        freed = sum(s.mem_mb for s in closable)
+        print(f"`claude-nap run` would close {len(closable)} of them and free ~{freed} MB.")
+    print("Auto-close: " + ("on, every %d minutes" % INTERVAL_MINUTES if os.path.exists(PLIST_PATH)
+                            else "off (turn on with `claude-nap install`)"))
+
+
+def cmd_run(args) -> None:
+    sessions = scan(args.hours)
+    if args.pid:
+        missing = set(args.pid) - {s.pid for s in sessions}
+        for pid in sorted(missing):
+            print(f"PID {pid} is not a running Claude session.", file=sys.stderr)
+        sessions = [s for s in sessions if s.pid in args.pid]
+        for s in sessions:
+            if s.reason:
+                print(f"Keeping {s.pid} ({s.name}): {s.reason}.")
+    targets = [s for s in sessions if s.reason is None]
+    if not targets:
+        if not args.quiet:
+            print("Nothing to close.")
+        return
+
+    closed = []
+    for s in targets:
+        if args.dry_run:
+            print(f"Would close {s.pid} \"{s.name}\" (idle {fmt_duration(s.idle_seconds)}, ~{s.mem_mb} MB)")
+            continue
+        if close(s):
+            closed.append(s)
+            print(f"{stamp()}  closed {s.pid} \"{s.name}\" after {fmt_duration(s.idle_seconds)} idle, "
+                  f"freed ~{s.mem_mb} MB\n                  cwd: {s.cwd}\n"
+                  f"                  session: {s.session_id}", flush=True)
+        else:
+            print(f"{stamp()}  could not close {s.pid} \"{s.name}\"", file=sys.stderr)
+
+    if closed:
+        freed = sum(s.mem_mb for s in closed)
+        notify_closed(closed)
+        if sys.stdout.isatty():
+            print(f"\nFreed ~{freed} MB. Run `claude-nap resume` in a session's terminal to bring it back.")
+
+
+def pick_to_resume(history: List[Closed]) -> Tuple[Optional[Closed], str]:
+    """Newest first: closed in this terminal, else in this folder, else any."""
+    running = running_session_ids()
+    latest: Dict[str, Closed] = {}
+    for entry in history:
+        latest[entry.session_id] = entry  # a session closed twice: keep the newest
+    candidates = sorted(
+        (e for e in latest.values()
+         if e.session_id not in running and transcript_exists(e.config_dir, e.session_id)),
+        key=lambda e: e.time, reverse=True,
+    )
+    shell, here = os.getppid(), os.path.realpath(os.getcwd())
+    try:
+        tty = os.path.basename(os.ttyname(sys.stdin.fileno()))
+    except OSError:
+        tty = ""
+    for entry in candidates:
+        if entry.shell_pid == shell and entry.tty == tty:
+            return entry, "closed in this terminal"
+    for entry in candidates:
+        if os.path.realpath(entry.cwd) == here:
+            return entry, "last closed in this folder"
+    if candidates:
+        return candidates[0], "last closed"
+    return None, ""
+
+
+def cmd_resume(args) -> None:
+    entry, why = pick_to_resume(load_history())
+    if entry is None:
+        sys.exit("Nothing to resume: every session claude-nap closed is running again (or none was closed).")
+    print(f"\033[2m[claude-nap] resuming \"{entry.name}\" ({why}, "
+          f"{fmt_duration(time.time() - entry.time)} ago) in {short_path(entry.cwd)}\033[0m", flush=True)
+    env = dict(os.environ)
+    if entry.config_env:
+        env["CLAUDE_CONFIG_DIR"] = entry.config_env
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        os.chdir(entry.cwd)
+    except OSError:
+        sys.exit(f"Its folder is gone: {entry.cwd}")
+    command = ["claude", "--resume", entry.session_id] + entry.flags
+    try:
+        # `claude` from PATH, so terminal wrappers (like cmux's) still apply.
+        os.execvpe("claude", command, env)
+    except OSError as error:
+        sys.exit(f"Could not start claude: {error}")
+
+
+def cmd_install(args) -> None:
+    os.makedirs(os.path.dirname(INSTALL_PATH), exist_ok=True)
+    source = os.path.realpath(__file__)
+    if source != os.path.realpath(INSTALL_PATH):
+        shutil.copy2(source, INSTALL_PATH)
+        os.chmod(INSTALL_PATH, 0o755)
+
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    plist = {
+        "Label": LABEL,
+        "ProgramArguments": [python, INSTALL_PATH, "run", "--quiet", "--hours", f"{args.hours:g}"],
+        "StartInterval": INTERVAL_MINUTES * 60,
+        "RunAtLoad": True,
+        "StandardOutPath": LOG_PATH,
+        "StandardErrorPath": LOG_PATH,
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "Nice": 10,
+    }
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        plist["EnvironmentVariables"] = {"CLAUDE_CONFIG_DIR": os.environ["CLAUDE_CONFIG_DIR"]}
+    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+    with open(PLIST_PATH, "wb") as f:
+        plistlib.dump(plist, f)
+
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    result = subprocess.run(["launchctl", "bootstrap", domain, PLIST_PATH], capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"launchctl could not load {PLIST_PATH}: {result.stderr.strip()}")
+    print(f"Installed {INSTALL_PATH}")
+    print(f"Every {INTERVAL_MINUTES} minutes, sessions idle for {fmt_hours(args.hours)}+ get closed.")
+    print(f"Log: {LOG_PATH}  (or `claude-nap log`)")
+
+
+def cmd_uninstall(args) -> None:
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    if os.path.exists(PLIST_PATH):
+        os.remove(PLIST_PATH)
+    print("Auto-close is off. (`claude-nap` itself is still at " + INSTALL_PATH + ".)")
+
+
+def cmd_log(args) -> None:
+    history = load_history()[-args.lines:]
+    if not history:
+        print("Nothing has been closed yet.")
+        return
+    running = running_session_ids()
+    for e in history:
+        state = "running again" if e.session_id in running else "closed"
+        print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(e.time))}  {e.name[:34]:<34} "
+              f"{state:<13} {short_path(e.cwd)}")
+    print("\n`claude-nap resume` reopens one; launchd output is in " + short_path(LOG_PATH))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="claude-nap", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
+
+    def hours_arg(p):
+        p.add_argument("--hours", type=float, default=DEFAULT_HOURS,
+                       help=f"close sessions idle at least this long (default {DEFAULT_HOURS:g})")
+
+    p = sub.add_parser("status", help="show sessions and what would be closed")
+    hours_arg(p)
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("run", help="close idle sessions now")
+    hours_arg(p)
+    p.add_argument("--dry-run", action="store_true", help="only say what would be closed")
+    p.add_argument("--pid", type=int, action="append", help="only consider this PID (repeatable)")
+    p.add_argument("--quiet", action="store_true", help="print nothing when there is nothing to close")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("resume", help="reopen the session closed in this terminal (else this folder, else latest)")
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("install", help="close idle sessions automatically every 15 minutes")
+    hours_arg(p)
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("uninstall", help="stop closing sessions automatically")
+    p.set_defaults(func=cmd_uninstall)
+
+    p = sub.add_parser("log", help="sessions closed so far")
+    p.add_argument("-n", "--lines", type=int, default=20)
+    p.set_defaults(func=cmd_log)
+
+    args = parser.parse_args()
+    if not args.command:
+        args = parser.parse_args(["status"])
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
